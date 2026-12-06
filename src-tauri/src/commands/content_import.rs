@@ -18,7 +18,6 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::Manager;
-use tauri::State;
 
 use crate::state::AppState;
 
@@ -401,10 +400,51 @@ pub(super) fn import_songs_and_refresh(
     Ok(report)
 }
 
+// Serialize import + index installation so concurrent imports cannot install
+// an older snapshot last. Build outside AppState's lock to keep detection usable.
+fn import_bibles_and_refresh(
+    app: &Mutex<AppState>,
+    parsed: Vec<(String, Result<rhema_bible::ParsedBible, rhema_bible::BibleError>)>,
+    overwrite: bool,
+) -> Result<(Vec<rhema_bible::BibleImportReport>, Vec<rhema_notes::import::ImportFailure>), String> {
+    static IMPORT_LOCK: Mutex<()> = Mutex::new(());
+    let _serial = IMPORT_LOCK.lock().map_err(|e| e.to_string())?;
+    if parsed.is_empty() { return Ok((Vec::new(), Vec::new())); }
+    let store = {
+        let state = app.lock().map_err(|e| e.to_string())?;
+        state.bible_db.as_ref().ok_or("Bible database not loaded")?
+            .user_store().ok_or("Imported Bibles are not available in this session")?
+    };
+    let mut bibles = Vec::new();
+    let mut failures = Vec::new();
+    for (name, parsed) in parsed {
+        match parsed.and_then(|b| store.import_bible(&b, overwrite)) {
+            Ok(report) => bibles.push(report),
+            Err(e) => failures.push(rhema_notes::import::ImportFailure { item: name, reason: e.to_string() }),
+        }
+    }
+    if bibles.iter().any(|b| matches!(b.status, rhema_bible::BibleImportStatus::Imported | rhema_bible::BibleImportStatus::Updated)) {
+        let verses = {
+            let state = app.lock().map_err(|e| e.to_string())?;
+            state.bible_db.as_ref().ok_or("Bible database not loaded")?
+                .load_all_verses_for_quotation(Some("en"))
+        };
+        match verses {
+            Ok(verses) => {
+                let matcher = rhema_detection::QuotationMatcher::build(verses);
+                app.lock().map_err(|e| e.to_string())?.quotation_matcher = matcher;
+            }
+            Err(e) => failures.push(rhema_notes::import::ImportFailure {
+                item: "Bible detection index".into(), reason: format!("Restart Manna to rebuild quotation detection: {e}"),
+            }),
+        }
+    }
+    Ok((bibles, failures))
+}
+
 #[tauri::command]
 pub async fn import_content(
     handle: tauri::AppHandle,
-    app: State<'_, Mutex<AppState>>,
     paths: Vec<String>,
     overwrite: bool,
 ) -> Result<ContentImportResult, String> {
@@ -422,30 +462,50 @@ pub async fn import_content(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut bibles = Vec::new();
-    if !parsed_bibles.is_empty() {
-        // Hold the app lock only to grab the store; the write has its own lock.
-        let store = {
-            let state = app.lock().map_err(|e| e.to_string())?;
-            let bible_db = state.bible_db.as_ref().ok_or("Bible database not loaded")?;
-            bible_db.user_store().ok_or("Imported Bibles are not available in this session")?
-        };
-        for (name, parsed) in parsed_bibles {
-            let outcome = parsed
-                .and_then(|b| store.import_bible(&b, overwrite))
-                .map_err(|e| e.to_string());
-            match outcome {
-                Ok(r) => bibles.push(r),
-                Err(e) => report.fail(name, e),
-            }
-        }
-    }
+    let worker = handle.clone();
+    let (bibles, failures) = tauri::async_runtime::spawn_blocking(move || {
+        import_bibles_and_refresh(&worker.state::<Mutex<AppState>>(), parsed_bibles, overwrite)
+    }).await.map_err(|e| e.to_string())??;
+    report.failed.extend(failures);
+
     Ok(ContentImportResult { report, bibles })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bible_import_and_replacement_refresh_quotation_detection_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle.db");
+        let conn = Connection::open(&bundle).unwrap();
+        conn.execute_batch(include_str!("../../../data/schema.sql")).unwrap();
+        drop(conn);
+        let mut state = AppState::new();
+        state.bible_db = Some(rhema_bible::BibleDb::open_with_user(&bundle, &dir.path().join("user.db")).unwrap());
+        let app = Mutex::new(state);
+        let original = "Bright stars shine above the quiet evening valley";
+        let replacement = "Gentle rivers flow through the green mountain forest";
+        let parsed = |text| vec![("test.xml".into(), rhema_bible::import::parse_osis(
+            &format!(r#"<osis><osisText osisIDWork="TEST" xml:lang="en"><div type="book" osisID="Gen"><verse osisID="Gen.1.1">{text}</verse></div></osisText></osis>"#), "test"))];
+        let (reports, errors) = import_bibles_and_refresh(&app, parsed(original), false).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(reports[0].status, rhema_bible::BibleImportStatus::Imported);
+        let first = app.lock().unwrap().quotation_matcher.match_transcript(original);
+        assert!(!first.is_empty());
+        let (reports, errors) = import_bibles_and_refresh(&app, parsed(replacement), false).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(reports[0].status, rhema_bible::BibleImportStatus::SkippedExisting);
+        assert!(!app.lock().unwrap().quotation_matcher.match_transcript(original).is_empty());
+        let (_, errors) = import_bibles_and_refresh(&app, parsed(replacement), true).unwrap();
+        assert!(errors.is_empty());
+        let state = app.lock().unwrap();
+        assert!(state.quotation_matcher.match_transcript(original).is_empty());
+        let hits = state.quotation_matcher.match_transcript(replacement);
+        assert!(!hits.is_empty());
+        assert_ne!(hits[0].verse_id, first[0].verse_id);
+    }
 
     #[test]
     fn custom_deck_sources_keep_separate_template_identities() {

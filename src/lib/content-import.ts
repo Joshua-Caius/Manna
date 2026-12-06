@@ -1,3 +1,4 @@
+import { clearContextSearchCache } from "@/lib/context-search"
 import { invoke } from "@tauri-apps/api/core"
 import type {
   ContentImportResult,
@@ -53,6 +54,7 @@ export async function importContent(
     await useSongStore.getState().hydrateSongs()
   }
   if (bibles.some((b) => b.status === "imported" || b.status === "updated")) {
+    clearContextSearchCache()
     const { useBibleStore } = await import("@/stores")
     const translations = await invoke<Translation[]>("list_translations")
     useBibleStore.getState().setTranslations(translations)
