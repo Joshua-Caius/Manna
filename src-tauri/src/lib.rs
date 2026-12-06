@@ -5,6 +5,8 @@ mod menu;
 #[cfg(feature = "onnx")]
 mod semantic_resources;
 mod state;
+mod resource_store;
+mod startup_resources;
 #[cfg(feature = "package-check")]
 mod package_check;
 
@@ -33,16 +35,17 @@ fn print_summary(window: tauri::WebviewWindow) -> Result<(), String> {
     Err("Summary printing requires the desktop app.".to_owned())
 }
 
-/// Release builds resolve only installed resources. Development builds can also
-/// resolve files from the checkout; a missing release resource must stay missing.
-fn resolve_resource(app: &tauri::App, rel: &str) -> std::path::PathBuf {
+/// Package checks deliberately bypass app-data copies and test the actual bundle.
+fn resource_path(app: &tauri::AppHandle, relative: &str) -> std::path::PathBuf {
     use tauri::Manager;
-    let bundled = app.path().resource_dir().unwrap_or_default().join(rel);
-    if cfg!(debug_assertions) && !bundled.exists() {
-        return std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..").join(rel);
+    if let Some(store) = app.try_state::<resource_store::ResourceStore>() {
+        return store.path(relative);
     }
-    bundled
+    app.path().resource_dir().unwrap_or_default().join(relative)
+}
+
+fn resolve_resource(app: &tauri::App, relative: &str) -> std::path::PathBuf {
+    resource_path(app.handle(), relative)
 }
 
 #[derive(serde::Deserialize)]
@@ -254,6 +257,8 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(tauri_plugin_log::log::LevelFilter::Info)
+                .max_file_size(5_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
                 .build(),
         )
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -272,6 +277,7 @@ pub fn run() {
         .manage(Mutex::new(commands::remote::HttpRuntime::new()))
         .manage(commands::sms::SmsRuntime::default())
         .manage(commands::sermon_audio::AudioEditRuntime::default())
+        .manage(commands::song_detection::SongDetectionRuntime::default())
         .manage(Mutex::new({
             let app_data = dirs::data_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -302,9 +308,12 @@ pub fn run() {
             }
         }))
         .invoke_handler(tauri::generate_handler![
+            commands::credentials::get_provider_credential,
+            commands::credentials::set_provider_credential,
             quit_app,
             open_devtools,
             get_flavor,
+            startup_resources::get_resource_health,
             print_summary,
             commands::bible::list_translations,
             commands::bible::list_books,
@@ -350,6 +359,9 @@ pub fn run() {
             commands::sermon_audio::suggest_sermon_audio,
             commands::sermon_audio::prepare_sermon_audio,
             commands::sermon_audio::read_prepared_sermon_audio,
+            commands::connections::get_church_connections,
+            commands::church_assets::get_private_church_assets,
+            commands::church_assets::import_private_church_assets,
             commands::sms::get_comms360_settings,
             commands::sms::save_comms360_settings,
             commands::sms::get_test_sms_batch,
@@ -430,6 +442,17 @@ pub fn run() {
             commands::songs::get_song,
             commands::songs::save_song,
             commands::songs::delete_song,
+            commands::song_detection::get_song_detection_status,
+            commands::song_detection::set_song_mode,
+            commands::song_detection::set_followed_song,
+            commands::song_detection::import_song_pack,
+            commands::song_detection::set_song_detection_listening,
+            commands::song_detection::set_song_detection_plan,
+            commands::song_detection::reset_song_detection,
+            commands::song_detection::confirm_detected_song,
+            commands::song_detection::enroll_song_audio,
+            commands::song_detection::list_song_fingerprints,
+            commands::song_detection::delete_song_fingerprint,
             commands::songs::search_genius,
             commands::songs::fetch_genius_lyrics,
             commands::songs::search_lrclib,
@@ -459,6 +482,8 @@ pub fn run() {
             commands::service_plan::plan_save_session_as_template,
             commands::assets::save_brand_asset,
             commands::video_assets::import_blank_video,
+            commands::youtube::youtube_player_url,
+            commands::youtube::youtube_output_visible,
             commands::assets::delete_brand_asset,
             commands::images::import_library_image,
         ])
@@ -488,20 +513,15 @@ pub fn run() {
                 Err(e) => log::warn!("[sleep] failed to acquire keepawake: {e}"),
             }
 
-            // Resource-dir first (production), dev fallback via resolve_resource.
+            let resource_health = (!checking_package).then(|| startup_resources::prepare(app));
+
+            // Normal startup uses verified app-owned resources; package checks use the bundle.
             // Installer places rhema.db at $RESOURCE_DIR/data/rhema.db per the
             // per-flavor tauri.conf.*.json resources block.
             let db_path = resolve_resource(app, "data/rhema.db");
 
             if db_path.exists() {
-                let opened = match &user_bibles_path {
-                    Some(user) => rhema_bible::BibleDb::open_with_user(&db_path, user).or_else(|e| {
-                        log::warn!("Imported Bibles unavailable ({e}); using bundled Bibles only");
-                        rhema_bible::BibleDb::open(&db_path)
-                    }),
-                    None => rhema_bible::BibleDb::open(&db_path),
-                };
-                match opened {
+                match startup_resources::checked_bible_with_user(&db_path, user_bibles_path.as_deref()) {
                     Ok(bible_db) => {
                         // Build quotation matching index from all English verses
                         log::info!("Building quotation matching index...");
@@ -540,8 +560,8 @@ pub fn run() {
             }
 
             // Try to load ONNX embedding model and pre-computed verse index.
-            // In production installs, resources live under $RESOURCE_DIR per the
-            // flavor config; in dev mode resolve_resource falls back to project root.
+            // ResourceStore resolves the app-owned, verified set. Package checks
+            // deliberately resolve the original installed bundle instead.
             let bundled_minilm = [
                 "models/fallback-minilm/model.onnx",
                 "models/fallback-minilm/tokenizer.json",
@@ -642,6 +662,7 @@ pub fn run() {
                                             let warm_started=std::time::Instant::now();
                                             if let Err(e)=detector.warm_up() {
                                                 log::warn!("Semantic warm-up failed: {e}");
+                                                continue;
                                             } else {
                                                 log::info!("Semantic detection ready: full warm-up elapsed_ms={}",warm_started.elapsed().as_millis());
                                             }
@@ -690,6 +711,10 @@ pub fn run() {
                         std::process::exit(1);
                     }
                 }
+            }
+
+            if let Some(health) = resource_health {
+                startup_resources::finish(app, health);
             }
 
             // Seed hymnals into songs table — respects enabledHymnals setting,
