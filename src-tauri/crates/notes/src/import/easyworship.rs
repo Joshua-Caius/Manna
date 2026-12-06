@@ -115,8 +115,8 @@ pub fn read_data_dir(dir: &Path) -> Result<ParsedSource, String> {
         };
         let sections = words.get(&rowid).map(|rtf| parse_words(rtf)).unwrap_or_default();
         parsed.songs.push(ImportedSong {
-            // Same id scheme as data/import-easyworship.py, so earlier script
-            // imports are recognised instead of duplicated.
+            // Local source key. The import command adds the library identity;
+            // legacy script imports cannot safely be assumed to share this library.
             id: format!("ew-{rowid}"),
             source: SOURCE_EASYWORSHIP,
             title: title.unwrap_or_default().trim().to_string(),
@@ -172,7 +172,7 @@ fn read_schedule_db(db: &Path, name: &str) -> Result<ParsedSource, String> {
         .map_err(sql_err)?;
 
     let mut parsed = ParsedSource::default();
-    let mut service = ImportedService { name: name.to_string(), source: SOURCE_EASYWORSHIP, items: Vec::new() };
+    let mut service = ImportedService { origin: None, name: name.to_string(), source: SOURCE_EASYWORSHIP, items: Vec::new() };
     for (rowid, title, author, kind) in items {
         let title = title.unwrap_or_default().trim().to_string();
         let is_song = kind == Some(SONG_PRESENTATION);
@@ -205,7 +205,7 @@ fn read_schedule_db(db: &Path, name: &str) -> Result<ParsedSource, String> {
         if slides.is_empty() {
             service.items.push(ServiceItem::Unsupported { kind: "EasyWorship item".into(), title });
         } else {
-            service.items.push(ServiceItem::Slides(ImportedDeck { title, slides }));
+            service.items.push(ServiceItem::Slides(ImportedDeck { origin: None, title, slides }));
         }
     }
     parsed.services.push(service);

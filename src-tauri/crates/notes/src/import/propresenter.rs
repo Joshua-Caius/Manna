@@ -415,7 +415,7 @@ pub fn read_playlist(path: &Path) -> Result<ParsedSource, String> {
     };
     let mut parsed = ParsedSource::default();
     for (playlist_name, items) in playlists {
-        parsed.services.push(ImportedService { name: playlist_name, source: SOURCE_PROPRESENTER, items });
+        parsed.services.push(ImportedService { origin: None, name: playlist_name, source: SOURCE_PROPRESENTER, items });
     }
     Ok(parsed)
 }

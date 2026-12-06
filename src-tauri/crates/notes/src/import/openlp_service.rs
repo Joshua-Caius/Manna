@@ -52,7 +52,7 @@ pub fn read_custom_db(path: &Path) -> Result<ParsedSource, String> {
             parsed.report.fail(title, "no slide text");
             continue;
         }
-        parsed.decks.push((SOURCE_OPENLP, ImportedDeck { title, slides }));
+        parsed.decks.push((SOURCE_OPENLP, ImportedDeck { origin: None, title, slides }));
     }
     Ok(parsed)
 }
@@ -67,7 +67,7 @@ fn slide_text(slide: &Value) -> String {
 }
 
 /// A song carried in a service: slides grouped by verse tag (`V1`, `C1`…),
-/// consecutive slides with one tag joined, later repeats dropped.
+/// consecutive slides with one tag joined, later repeats preserved.
 fn service_song(header: &Value, slides: &[Value]) -> Option<ImportedSong> {
     let title = str_field(header, "title").trim().to_string();
     let mut sections: Vec<(String, Section)> = Vec::new();
@@ -82,9 +82,6 @@ fn service_song(header: &Value, slides: &[Value]) -> Option<ImportedSong> {
                 section.lines.extend(lines);
                 continue;
             }
-        }
-        if !tag.is_empty() && sections.iter().any(|(t, _)| *t == tag) {
-            continue; // a repeat of a section already captured
         }
         let kind = match tag.chars().next() {
             Some('c') => SectionKind::Chorus,
@@ -132,7 +129,7 @@ pub fn parse_service_json(json: &str, name: &str) -> Result<ImportedService, Str
                 if texts.is_empty() {
                     continue;
                 }
-                ServiceItem::Slides(ImportedDeck { title, slides: texts })
+                ServiceItem::Slides(ImportedDeck { origin: None, title, slides: texts })
             }
             "images" => ServiceItem::Unsupported { kind: "Image".into(), title },
             "media" => ServiceItem::Unsupported { kind: "Media".into(), title },
@@ -141,7 +138,7 @@ pub fn parse_service_json(json: &str, name: &str) -> Result<ImportedService, Str
         };
         items.push(item);
     }
-    Ok(ImportedService { name: name.to_string(), source: SOURCE_OPENLP, items })
+    Ok(ImportedService { origin: None, name: name.to_string(), source: SOURCE_OPENLP, items })
 }
 
 /// Read an OpenLP service file (`.osz` / `.oszl`).
@@ -183,7 +180,11 @@ mod tests {
         assert_eq!(s.items.len(), 3);
         let ServiceItem::Song(song) = &s.items[0] else { panic!("song expected") };
         assert_eq!(song.author.as_deref(), Some("Sinach"));
-        assert_eq!(song.sections.len(), 3, "repeat chorus dropped");
+        assert_eq!(song.sections.len(), 4, "repeat chorus preserved");
+        assert_eq!(song.sections[3], song.sections[1]);
+        let data: Value = serde_json::from_str(&super::super::song_data_json(&song.sections)).unwrap();
+        assert_eq!(data["stanzas"].as_array().unwrap().len(), 4);
+        assert_eq!(data["autoChorus"], false);
         assert_eq!(song.sections[1].kind, SectionKind::Chorus);
         assert_eq!(song.sections[1].lines, ["Way maker, miracle worker"]);
         assert!(matches!(&s.items[1], ServiceItem::Slides(d) if d.title == "John 3:16 KJV"));

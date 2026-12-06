@@ -121,8 +121,12 @@ pub fn parse_lyrics(xml: &str, verse_order: &str) -> Vec<Section> {
 
     let order: Vec<String> = verse_order.split_whitespace().map(str::to_lowercase).collect();
     if !order.is_empty() {
-        let rank = |key: &str| order.iter().position(|o| o == key).unwrap_or(usize::MAX);
-        tagged.sort_by_key(|(key, _)| rank(key));
+        let ordered: Vec<_> = order.iter()
+            .filter_map(|key| tagged.iter().find(|(id, _)| id == key).map(|(_, section)| section.clone()))
+            .collect();
+        if !ordered.is_empty() {
+            return ordered;
+        }
     }
     tagged.into_iter().map(|(_, s)| s).collect()
 }
@@ -262,7 +266,7 @@ Hallelujah!]]></verse><verse type="b" label="1">Bridge &amp; more</verse><verse 
     fn verse_order_reorders_sections() {
         let s = parse_lyrics(XML, "v1 c1 v2 c1 b1");
         let firsts: Vec<_> = s.iter().map(|x| x.lines[0].as_str()).collect();
-        assert_eq!(firsts, vec!["All creatures of our God and King,", "O praise Him,", "Thou rushing wind", "Bridge & more"]);
+        assert_eq!(firsts, vec!["All creatures of our God and King,", "O praise Him,", "Thou rushing wind", "O praise Him,", "Bridge & more"]);
     }
 
     #[test]

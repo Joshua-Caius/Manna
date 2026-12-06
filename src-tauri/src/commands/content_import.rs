@@ -16,6 +16,8 @@ use rhema_notes::import::{ccli, easyworship, openlp, openlp_service, propresente
 use rhema_notes::SessionDb;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tauri::Manager;
 use tauri::State;
 
 use crate::state::AppState;
@@ -66,7 +68,9 @@ fn openlp_roots() -> Vec<PathBuf> {
 /// The `Data` folder of an OpenLP root, or the folder itself when the user
 /// picked `Data` directly.
 fn openlp_data_dir(path: &Path) -> Option<PathBuf> {
-    let looks_like_data = |d: &Path| ["songs", "bibles", "custom"].iter().any(|s| d.join(s).is_dir());
+    let looks_like_data = |d: &Path| d.join("songs/songs.sqlite").is_file()
+        || d.join("custom/custom.sqlite").is_file()
+        || !files_with_ext(&d.join("bibles"), &["sqlite"]).is_empty();
     ["Data", "data"]
         .iter()
         .map(|d| path.join(d))
@@ -221,8 +225,34 @@ struct Plan {
 impl Plan {
     fn add(&mut self, result: Result<ParsedSource, String>, path: &Path) {
         match result {
-            Ok(parsed) => self.content.merge(parsed),
+            Ok(mut parsed) => {
+                scope_song_ids(&mut parsed, path);
+                self.content.merge(parsed);
+            },
             Err(e) => self.content.report.fail(display_name(path), e),
+        }
+    }
+}
+
+/// Source-local numeric ids are not identities across different libraries.
+/// Canonical paths keep re-imports stable and separate independent files.
+fn scope_song_ids(parsed: &mut ParsedSource, path: &Path) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let namespace = format!("{:x}", Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+    let scope = |song: &mut rhema_notes::import::ImportedSong| {
+        song.id = format!("import-{namespace}-{}", song.id);
+    };
+    for song in &mut parsed.songs { scope(song); }
+    for (source, deck) in &mut parsed.decks {
+        deck.origin = Some(format!("{namespace}:decks:{source}"));
+    }
+    for (index, service) in parsed.services.iter_mut().enumerate() {
+        service.origin = Some(format!("{namespace}:service:{index}"));
+        for (item_index, item) in service.items.iter_mut().enumerate() {
+            if let rhema_notes::import::ServiceItem::Song(song) = item {
+                scope(song);
+                song.id = format!("{}:service:{index}:item:{item_index}", song.id);
+            }
         }
     }
 }
@@ -258,7 +288,7 @@ fn classify_sqlite(path: &Path, plan: &mut Plan) {
         plan.bibles.push(path.to_path_buf());
     } else if has("song") {
         let dir = path.parent().unwrap_or(path);
-        plan.add(easyworship::read_data_dir(dir), path);
+        plan.add(easyworship::read_data_dir(dir), &dir.join("Songs.db"));
     } else {
         plan.content.report.fail(display_name(path), "not a song, custom slide or Bible database");
     }
@@ -268,12 +298,12 @@ fn classify_file(path: &Path, plan: &mut Plan) {
     match ext(path).as_str() {
         "sqlite" | "db" => classify_sqlite(path, plan),
         e if propresenter::DOCUMENT_EXTENSIONS.contains(&e) => {
-            plan.content.merge(propresenter::read_documents(&[path.to_path_buf()]));
+            plan.add(Ok(propresenter::read_documents(&[path.to_path_buf()])), path);
         }
         e if propresenter::PLAYLIST_EXTENSIONS.contains(&e) => plan.add(propresenter::read_playlist(path), path),
         e if openlp_service::SERVICE_EXTENSIONS.contains(&e) => plan.add(openlp_service::read_service(path), path),
         easyworship::SCHEDULE_EXTENSION => plan.add(easyworship::read_schedule(path), path),
-        e if ccli::EXTENSIONS.contains(&e) => plan.content.merge(ccli::read_files(&[path])),
+        e if ccli::EXTENSIONS.contains(&e) => plan.add(Ok(ccli::read_files(&[path])), path),
         "xml" | "osis" | "zefania" | "zef" => plan.bibles.push(path.to_path_buf()),
         _ => plan.content.report.fail(display_name(path), "file type not supported"),
     }
@@ -288,7 +318,7 @@ fn classify_dir(dir: &Path, plan: &mut Plan, depth: usize) {
     match ew.as_slice() {
         [] => {}
         [one] => {
-            plan.add(easyworship::read_data_dir(one), one);
+            plan.add(easyworship::read_data_dir(one), &one.join("Songs.db"));
             return;
         }
         many => {
@@ -310,8 +340,8 @@ fn classify_dir(dir: &Path, plan: &mut Plan, depth: usize) {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     let documents: Vec<PathBuf> = paths.iter().filter(|p| propresenter::is_document(p)).cloned().collect();
-    if !documents.is_empty() {
-        plan.content.merge(propresenter::read_documents(&documents));
+    for document in &documents {
+        classify_file(document, plan);
     }
     for path in paths.iter().filter(|p| !propresenter::is_document(p)) {
         if path.is_dir() {
@@ -331,7 +361,8 @@ fn supported_extension(path: &Path) -> bool {
     propresenter::PLAYLIST_EXTENSIONS.contains(&e.as_str())
         || openlp_service::SERVICE_EXTENSIONS.contains(&e.as_str())
         || e == easyworship::SCHEDULE_EXTENSION
-        || matches!(e.as_str(), "usr" | "osis" | "zefania" | "zef")
+        || ccli::EXTENSIONS.contains(&e.as_str())
+        || matches!(e.as_str(), "xml" | "sqlite" | "db" | "osis" | "zefania" | "zef")
 }
 
 fn classify(paths: &[String]) -> Result<Plan, String> {
@@ -354,9 +385,25 @@ fn classify(paths: &[String]) -> Result<Plan, String> {
 
 // ---------------------------------------------------------------- import
 
+// Runs on a blocking worker. Drop the DB lock before rebuilding detection.
+pub(super) fn import_songs_and_refresh(
+    db: &DbState,
+    runtime: &super::song_detection::SongDetectionRuntime,
+    content: ParsedSource,
+    overwrite: bool,
+) -> Result<ImportReport, String> {
+    let report = if content.is_empty() { content.report } else {
+        db.lock().map_err(|e| e.to_string())?.import_content(content, overwrite).map_err(|e| e.to_string())?
+    };
+    if report.imported + report.updated > 0 {
+        super::song_detection::refresh_lyrics(runtime, db)?;
+    }
+    Ok(report)
+}
+
 #[tauri::command]
 pub async fn import_content(
-    db: State<'_, DbState>,
+    handle: tauri::AppHandle,
     app: State<'_, Mutex<AppState>>,
     paths: Vec<String>,
     overwrite: bool,
@@ -364,11 +411,10 @@ pub async fn import_content(
     let plan = tauri::async_runtime::spawn_blocking(move || classify(&paths)).await.map_err(|e| e.to_string())??;
     let Plan { content, bibles: bible_files } = plan;
 
-    let mut report = if content.is_empty() {
-        content.report
-    } else {
-        db.lock().map_err(|e| e.to_string())?.import_content(content, overwrite).map_err(|e| e.to_string())?
-    };
+    let worker = handle.clone();
+    let mut report = tauri::async_runtime::spawn_blocking(move || {
+        import_songs_and_refresh(&worker.state::<DbState>(), &worker.state::<super::song_detection::SongDetectionRuntime>(), content, overwrite)
+    }).await.map_err(|e| e.to_string())??;
 
     let parsed_bibles = tauri::async_runtime::spawn_blocking(move || {
         bible_files.into_iter().map(|p| (display_name(&p), rhema_bible::parse_bible_file(&p))).collect::<Vec<_>>()
@@ -400,6 +446,81 @@ pub async fn import_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_deck_sources_keep_separate_template_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE custom_slide (title TEXT, text TEXT); INSERT INTO custom_slide VALUES ('Welcome', '<song><lyrics><verse type=\"custom\" label=\"1\">Hello</verse></lyrics></song>');").unwrap();
+            path
+        };
+        let first = make("first.sqlite");
+        let second = make("second.sqlite");
+        let parsed = classify(&[first.display().to_string(), second.display().to_string()]).unwrap().content;
+        assert_ne!(parsed.decks[0].1.origin, parsed.decks[1].1.origin);
+        let db = SessionDb::open(std::path::Path::new(":memory:")).unwrap();
+        db.import_content(parsed, true).unwrap();
+        assert_eq!(db.list_templates().unwrap().len(), 2);
+        db.import_content(classify(&[first.display().to_string()]).unwrap().content, true).unwrap();
+        assert_eq!(db.list_templates().unwrap().len(), 2);
+    }
+
+    fn lyric_file(path: &Path, title: &str, line: &str) {
+        std::fs::write(path, format!("{title}\n\nVerse 1\n{line}\n\nCCLI Song # 123\n")).unwrap();
+    }
+
+    #[test]
+    fn different_libraries_with_the_same_song_id_never_replace_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        lyric_file(&first, "First", "Bright stars shining in the evening sky");
+        lyric_file(&second, "Second", "Gentle waves rolling on the golden sand");
+        let parse = |p: &Path| classify(&[p.display().to_string()]).unwrap().content;
+        let first_id = parse(&first).songs[0].id.clone();
+        let second_id = parse(&second).songs[0].id.clone();
+        assert_ne!(first_id, second_id);
+        let db = SessionDb::open(&dir.path().join("manna.db")).unwrap();
+        db.import_content(parse(&first), false).unwrap();
+        let added = db.import_content(parse(&second), true).unwrap();
+        assert_eq!((added.imported, added.updated), (1, 0));
+        assert_eq!(db.get_song(&first_id).unwrap().3, "First");
+        lyric_file(&second, "Second revised", "New lyrics from the same source");
+        assert_eq!(db.import_content(parse(&second), false).unwrap().skipped_existing, 1);
+        assert_eq!(db.get_song(&second_id).unwrap().3, "Second");
+        assert_eq!(db.import_content(parse(&second), true).unwrap().updated, 1);
+        assert_eq!(db.get_song(&second_id).unwrap().3, "Second revised");
+        assert_eq!(db.get_song(&first_id).unwrap().3, "First");
+    }
+
+    #[test]
+    fn easyworship_folder_and_database_selection_share_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let songs = dir.path().join("Songs.db");
+        Connection::open(&songs).unwrap().execute_batch("CREATE TABLE song (title TEXT, author TEXT); INSERT INTO song VALUES ('Song', 'Author');").unwrap();
+        Connection::open(dir.path().join("SongWords.db")).unwrap().execute_batch("CREATE TABLE word (song_id INTEGER, words TEXT); INSERT INTO word VALUES (1, 'Words of the imported song');").unwrap();
+        let folder = classify(&[dir.path().display().to_string()]).unwrap();
+        let file = classify(&[songs.display().to_string()]).unwrap();
+        assert_eq!(folder.content.songs.len(), 1);
+        assert_eq!(folder.content.songs[0].id, file.content.songs[0].id);
+    }
+
+    #[test]
+    fn folder_import_includes_songselect_text_and_bible_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        lyric_file(&dir.path().join("song.txt"), "New song", "Bright stars shining in the evening sky");
+        std::fs::write(dir.path().join("bible.xml"), "<bible/>").unwrap();
+        std::fs::write(dir.path().join("notes.pdf"), "%PDF").unwrap();
+        let nested = dir.path().join("songs");
+        std::fs::create_dir(&nested).unwrap();
+        lyric_file(&nested.join("nested.txt"), "Nested", "New words in a nested folder");
+        let plan = classify(&[dir.path().display().to_string()]).unwrap();
+        assert_eq!(plan.content.songs.len(), 2);
+        assert_eq!(plan.bibles, [dir.path().join("bible.xml")]);
+        assert!(plan.content.report.failed.is_empty());
+    }
 
     #[test]
     fn ew_label_is_profile_folder() {
@@ -437,4 +558,3 @@ mod tests {
         assert_eq!(plan.bibles.len(), 1);
     }
 }
-

@@ -72,6 +72,7 @@ pub struct ImportedSong {
 /// presentation, a Bible passage inside a service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedDeck {
+    pub origin: Option<String>,
     pub title: String,
     /// One entry per slide; lines separated by `\n`.
     pub slides: Vec<String>,
@@ -95,6 +96,7 @@ pub enum ServiceItem {
 /// playlist. Becomes a service-plan template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedService {
+    pub origin: Option<String>,
     pub name: String,
     pub source: &'static str,
     pub items: Vec<ServiceItem>,
@@ -158,40 +160,20 @@ impl ParsedSource {
 
 /// Build Manna's `songs.data` JSON.
 ///
-/// Manna models a song as ordered verse stanzas plus one chorus that
-/// `autoChorus` repeats after every stanza. The first chorus becomes that
-/// chorus; repeats of it are dropped; a different second chorus stays in
-/// order as a stanza. A chorus-only song keeps its chorus as a plain stanza,
-/// because playback walks `stanzas` and would otherwise show nothing.
+/// Store the source arrangement explicitly. An automatic chorus would insert
+/// sections the source never requested and discard repeated choruses.
 pub fn song_data_json(sections: &[Section]) -> String {
-    let has_non_chorus = sections.iter().any(|s| s.kind != SectionKind::Chorus);
-    let chorus = if has_non_chorus {
-        sections.iter().find(|s| s.kind == SectionKind::Chorus)
-    } else {
-        None
-    };
-
-    let mut stanzas = Vec::new();
-    for section in sections {
-        if let Some(ch) = chorus {
-            if section.kind == SectionKind::Chorus && section.lines == ch.lines {
-                continue;
-            }
-        }
-        stanzas.push(json!({
-            "id": format!("v{}", stanzas.len() + 1),
-            "kind": "verse",
-            "lines": section.lines,
-        }));
-    }
-
+    let stanzas: Vec<_> = sections.iter().enumerate().map(|(i, section)| json!({
+        "id": format!("v{}", i + 1),
+        "kind": "verse",
+        "lines": section.lines,
+    })).collect();
     json!({
         "stanzas": stanzas,
-        "chorus": chorus.map(|c| json!({ "id": "ch", "kind": "chorus", "lines": c.lines })),
-        "autoChorus": chorus.is_some(),
+        "chorus": null,
+        "autoChorus": false,
         "lineMode": "stanza-pair",
-    })
-    .to_string()
+    }).to_string()
 }
 
 fn has_chorus(data: &str) -> bool {
@@ -230,7 +212,7 @@ impl SessionDb {
 
     /// Write everything in one transaction. Songs whose id already exists are
     /// skipped unless `overwrite`, so operator edits survive a re-import; the
-    /// same goes for templates with an existing name.
+    /// same goes for templates with the same source identity.
     pub fn import_content(&self, parsed: ParsedSource, overwrite: bool) -> Result<ImportReport> {
         let ParsedSource { songs, decks, services, mut report } = parsed;
         let tx = self.conn().unchecked_transaction()?;
@@ -238,19 +220,19 @@ impl SessionDb {
             self.write_song(song, overwrite, &mut report)?;
         }
 
-        let mut by_source: Vec<(&'static str, TemplateItems)> = Vec::new();
+        let mut by_source: Vec<(&str, Option<&str>, TemplateItems)> = Vec::new();
         for (source, deck) in &decks {
-            let idx = by_source.iter().position(|(s, _)| s == source).unwrap_or_else(|| {
-                by_source.push((source, Vec::new()));
+            let idx = by_source.iter().position(|(s, origin, _)| s == source && *origin == deck.origin.as_deref()).unwrap_or_else(|| {
+                by_source.push((source, deck.origin.as_deref(), Vec::new()));
                 by_source.len() - 1
             });
-            let items = &mut by_source[idx].1;
+            let items = &mut by_source[idx].2;
             items.push((PlanItemType::Section, section_item_json(&deck.title)));
             deck_items(deck, items);
         }
-        for (source, items) in by_source {
+        for (source, origin, items) in by_source {
             let name = format!("{} custom slides", source_name(source));
-            self.write_template(&name, &items, overwrite, &mut report)?;
+            self.write_template(&name, origin, &items, overwrite, &mut report)?;
         }
 
         for service in services {
@@ -258,7 +240,7 @@ impl SessionDb {
             for item in service.items {
                 match item {
                     ServiceItem::Song(song) => {
-                        if let Some((id, data)) = self.resolve_service_song(song, &mut report)? {
+                        if let Some((id, data)) = self.resolve_service_song(song, overwrite, &mut report)? {
                             items.push((PlanItemType::Song, song_item_json(&id, &data)));
                         }
                     }
@@ -281,7 +263,7 @@ impl SessionDb {
                 }
             }
             let name = format!("{} ({})", service.name.trim(), source_name(service.source));
-            self.write_template(&name, &items, overwrite, &mut report)?;
+            self.write_template(&name, service.origin.as_deref(), &items, overwrite, &mut report)?;
         }
         tx.commit()?;
         Ok(report)
@@ -339,26 +321,19 @@ impl SessionDb {
             .optional()?)
     }
 
-    /// A song carried inside a service: reuse the library copy when the same
-    /// id or title is already in Manna, otherwise add it.
-    fn resolve_service_song(&self, song: ImportedSong, report: &mut ImportReport) -> Result<Option<(String, String)>> {
-        if let Some(data) = self.song_data(&song.id)? {
-            report.songs_linked += 1;
-            return Ok(Some((song.id, data)));
-        }
-        if let Some(found) = self.find_song_by_title(&song.title)? {
-            report.songs_linked += 1;
-            return Ok(Some(found));
-        }
+    /// Embedded lyrics belong to the source, not to a same-titled library song.
+    fn resolve_service_song(&self, song: ImportedSong, overwrite: bool, report: &mut ImportReport) -> Result<Option<(String, String)>> {
+        let id = song.id.clone();
         report.found += 1;
-        let Some(id) = self.write_song(song, false, report)? else { return Ok(None) };
+        self.write_song(song, overwrite, report)?;
         Ok(self.song_data(&id)?.map(|data| (id, data)))
     }
 
-    /// Create a template, or replace a same-named one when `overwrite`.
+    /// Replace only a template owned by this source; never match on its name.
     fn write_template(
         &self,
         name: &str,
+        origin: Option<&str>,
         items: &TemplateItems,
         overwrite: bool,
         report: &mut ImportReport,
@@ -366,24 +341,29 @@ impl SessionDb {
         if items.is_empty() {
             return Ok(());
         }
-        let existing: Option<i64> = self
-            .conn()
-            .query_row("SELECT id FROM service_plan_templates WHERE name = ?1", params![name], |r| r.get(0))
-            .optional()?;
-        if let Some(id) = existing {
+        let existing: Option<i64> = self.conn().query_row(
+            "SELECT t.id FROM imported_templates i JOIN service_plan_templates t ON t.id = i.template_id WHERE i.origin = ?1",
+            params![origin], |r| r.get(0),
+        ).optional()?;
+        let id = if let Some(id) = existing {
             if !overwrite {
                 report.templates_skipped.push(name.to_string());
                 return Ok(());
             }
-            self.conn()
-                .execute("DELETE FROM service_plan_items WHERE plan_id = ?1 AND plan_kind = 'template'", params![id])?;
-            self.conn().execute("DELETE FROM service_plan_templates WHERE id = ?1", params![id])?;
-        }
-        let template = self.create_template(name, Some("Imported"))?;
+            self.conn().execute("DELETE FROM service_plan_items WHERE plan_id = ?1 AND plan_kind = 'template'", params![id])?;
+            id
+        } else {
+            let id = self.create_template(name, Some("Imported"))?.id;
+            if let Some(origin) = origin {
+                self.conn().execute("INSERT INTO imported_templates (origin, template_id) VALUES (?1, ?2)
+                    ON CONFLICT(origin) DO UPDATE SET template_id = excluded.template_id", params![origin, id])?;
+            }
+            id
+        };
         for (i, (kind, data)) in items.iter().enumerate() {
             #[expect(clippy::cast_precision_loss, reason = "item counts are far below 2^52")]
             let order = (i + 1) as f64;
-            self.add_plan_item(template.id, PlanKind::Template, *kind, data, order, None)?;
+            self.add_plan_item(id, PlanKind::Template, *kind, data, order, None)?;
         }
         report.templates.push(name.to_string());
         Ok(())
@@ -408,8 +388,60 @@ mod tests {
         }
     }
 
+    fn service_import(origin: &str, line: &str) -> ParsedSource {
+        ParsedSource {
+            services: vec![ImportedService {
+                origin: Some(origin.into()), name: "Sunday".into(), source: SOURCE_OPENLP,
+                items: vec![ServiceItem::Song(song(&format!("{origin}-song"), vec![sec(SectionKind::Verse, &[line])]))],
+            }], ..Default::default()
+        }
+    }
+
     #[test]
-    fn first_chorus_becomes_auto_chorus_and_repeats_drop() {
+    fn replacement_only_changes_the_template_from_the_same_origin() {
+        let mut db = SessionDb::open(std::path::Path::new(":memory:")).unwrap();
+        let manual = db.create_template("Sunday (OpenLP)", None).unwrap();
+        db.add_plan_item(manual.id, PlanKind::Template, PlanItemType::Section, "manual", 1.0, None).unwrap();
+        db.import_content(service_import("a", "first"), true).unwrap();
+        db.import_content(service_import("b", "second"), true).unwrap();
+        let a: i64 = db.conn().query_row("SELECT template_id FROM imported_templates WHERE origin='a'", [], |r| r.get(0)).unwrap();
+        db.rename_template(a, "Operator name").unwrap();
+        db.import_content(service_import("a", "updated"), true).unwrap();
+        assert_eq!(db.list_templates().unwrap().len(), 3);
+        assert_eq!(db.get_plan(manual.id, PlanKind::Template).unwrap().items[0].item_data, "manual");
+        assert!(db.song_data("b-song").unwrap().unwrap().contains("second"));
+        assert_eq!(db.list_templates().unwrap().iter().find(|t| t.id == a).unwrap().name, "Operator name");
+        db.delete_template(a).unwrap();
+        db.import_content(service_import("a", "restored"), true).unwrap();
+        assert_eq!(db.list_templates().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn service_song_keeps_source_lyrics_instead_of_same_titled_library_copy() {
+        let db = SessionDb::open(std::path::Path::new(":memory:")).unwrap();
+        db.import_songs(ParsedSource { songs: vec![song("manual", vec![sec(SectionKind::Verse, &["library lyrics"])])], ..Default::default() }, false).unwrap();
+        db.import_content(service_import("a", "source lyrics"), true).unwrap();
+        let template = &db.list_templates().unwrap()[0];
+        let plan = db.get_plan(template.id, PlanKind::Template).unwrap();
+        assert!(plan.items[0].item_data.contains("a-song"));
+        assert!(db.song_data("a-song").unwrap().unwrap().contains("source lyrics"));
+        assert!(db.song_data("manual").unwrap().unwrap().contains("library lyrics"));
+    }
+
+    #[test]
+    fn service_song_reimport_respects_keep_and_replace() {
+        let db = SessionDb::open(std::path::Path::new(":memory:")).unwrap();
+        db.import_content(service_import("a", "original"), false).unwrap();
+        let kept = db.import_content(service_import("a", "changed"), false).unwrap();
+        assert_eq!(kept.skipped_existing, 1);
+        assert!(db.song_data("a-song").unwrap().unwrap().contains("original"));
+        let replaced = db.import_content(service_import("a", "changed"), true).unwrap();
+        assert_eq!(replaced.updated, 1);
+        assert!(db.song_data("a-song").unwrap().unwrap().contains("changed"));
+    }
+
+    #[test]
+    fn explicit_choruses_keep_their_source_positions() {
         let data: serde_json::Value = serde_json::from_str(&song_data_json(&[
             sec(SectionKind::Verse, &["v1"]),
             sec(SectionKind::Chorus, &["ch"]),
@@ -418,10 +450,10 @@ mod tests {
             sec(SectionKind::Chorus, &["ch2"]),
         ]))
         .unwrap();
-        assert_eq!(data["autoChorus"], true);
-        assert_eq!(data["chorus"]["lines"][0], "ch");
+        assert_eq!(data["autoChorus"], false);
+        assert!(data["chorus"].is_null());
         let stanzas: Vec<_> = data["stanzas"].as_array().unwrap().iter().map(|s| s["lines"][0].clone()).collect();
-        assert_eq!(stanzas, vec!["v1", "bridge", "ch2"]);
+        assert_eq!(stanzas, vec!["v1", "ch", "bridge", "ch", "ch2"]);
         assert_eq!(data["stanzas"][2]["id"], "v3");
     }
 
@@ -474,8 +506,9 @@ mod tests {
         let mut same_title = song("pp-x", vec![sec(SectionKind::Verse, &["dup"])]);
         same_title.title = " test ".into(); // matches "Test" already in Manna
         let parsed = || ParsedSource {
-            decks: vec![(SOURCE_OPENLP, ImportedDeck { title: "Welcome".into(), slides: vec!["Hello".into(), " ".into()] })],
+            decks: vec![(SOURCE_OPENLP, ImportedDeck { origin: Some("test-decks".into()), title: "Welcome".into(), slides: vec!["Hello".into(), " ".into()] })],
             services: vec![ImportedService {
+                origin: Some("test-service".into()),
                 name: "Sunday".into(),
                 source: SOURCE_EASYWORSHIP,
                 items: vec![
@@ -483,7 +516,7 @@ mod tests {
                     ServiceItem::Song(same_title.clone()),
                     ServiceItem::Song(carried.clone()),
                     ServiceItem::SongTitle("Missing".into()),
-                    ServiceItem::Slides(ImportedDeck { title: "John 3:16".into(), slides: vec!["For God so loved".into()] }),
+                    ServiceItem::Slides(ImportedDeck { origin: None, title: "John 3:16".into(), slides: vec!["For God so loved".into()] }),
                     ServiceItem::Unsupported { kind: "Image".into(), title: "logo.png".into() },
                 ],
             }],
@@ -492,15 +525,15 @@ mod tests {
 
         let report = db.import_content(parsed(), false).unwrap();
         assert_eq!(report.templates, ["OpenLP custom slides", "Sunday (EasyWorship)"]);
-        assert_eq!((report.songs_linked, report.imported), (1, 1));
+        assert_eq!((report.songs_linked, report.imported), (0, 2));
 
         let templates = db.list_templates().unwrap();
         let sunday = templates.iter().find(|t| t.name == "Sunday (EasyWorship)").unwrap();
         let plan = db.get_plan(sunday.id, PlanKind::Template).unwrap();
         let kinds: Vec<_> = plan.items.iter().map(|i| i.item_type.as_str()).collect();
         assert_eq!(kinds, ["section", "song", "song", "section", "announcement", "section"]);
-        assert!(plan.items[1].item_data.contains(r#""songId":"openlp-1""#));
-        assert!(plan.items[1].item_data.contains(r#""autoChorus":true"#));
+        assert!(plan.items[1].item_data.contains(r#""songId":"pp-x""#));
+        assert!(plan.items[1].item_data.contains(r#""autoChorus":false"#));
         assert!(plan.items[3].item_data.contains("Song not in Manna: Missing"));
         let deck = templates.iter().find(|t| t.name == "OpenLP custom slides").unwrap();
         assert_eq!(db.get_plan(deck.id, PlanKind::Template).unwrap().items.len(), 2, "section + one non-blank slide");
